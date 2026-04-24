@@ -150,6 +150,7 @@ Provides a user-friendly interface to interact with the system.
 * Service status dashboard
 * File explorer (optional)
 * Prompt templates
+* Model training and fine-tuning interface
 
 #### Suggested stack
 
