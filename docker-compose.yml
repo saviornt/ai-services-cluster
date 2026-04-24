@@ -1,0 +1,107 @@
+services:
+  # === ComfyUI ===
+  comfyui:
+    image: ghcr.io/saviornt/comfyui-nvidia-container:latest
+    container_name: comfyui:v1.0
+    restart: unless-stopped
+    ports:
+      - "8181:8181"
+    volumes:
+      - comfyui:/ComfyUI
+    environment:
+      - COMFYUI_EXTRA_ARGS=--force-fp16 --lowvram --preview-method auto
+    networks:
+      - ai-services
+    gpus: all
+
+  piper-tts:
+    image: linuxserver/piper:latest
+    container_name: piper-tts:v0.1
+    restart: unless-stopped
+    ports:
+      - "5000:5000"
+    volumes:
+      - piper-voices:/app/voices
+      - piper-config:/config
+    networks:
+      - ai-services
+
+  # === Ollama ===
+  ollama:
+    image: ollama/ollama:latest
+    container_name: ollama:v1.0
+    restart: unless-stopped
+    ports:
+      - "11434:11434"
+    environment:
+      - OLLAMA_MODELS=/models
+      - OLLAMA_HOST=0.0.0.0:11434
+    volumes:
+      - ollama-models:/models
+    networks:
+      - ai-services
+    gpus: all
+
+  # === Agent Orchestration API ===
+  backend-services:
+    build: ./backend-services
+    container_name: backend-services:v0.1
+    restart: unless-stopped
+    ports:
+      - "5011:5010"
+    environment:
+      - OLLAMA_HOST=http://ollama:11434
+      - MONGODB_URI=mongodb://localhost:27017/ai_services
+      - REDIS_URL=redis://localhost:6379
+      - MCP_TOOLS_URL=http://mcp-tools:8101
+      - COMFYUI_URL=http://comfyui:8181
+      - PIPER_URL=http://piper-tts:5000
+    depends_on:
+      - ollama
+      - mcp-tools
+    networks:
+      - ai-services
+
+  # === Web UI ===
+  web-ui:
+    build:
+      context: ./web-ui
+      dockerfile: Dockerfile
+    container_name: web-ui:v0.1
+    restart: unless-stopped
+    ports:
+      - "3000:5012"
+    environment:
+      - AGENT_API_URL=http://localhost:5012
+      - NODE_ENV=production
+    depends_on:
+      - backend-services
+    networks:
+      - ai-services
+
+  # === MCP Tools Server ===
+  mcp-tools:
+    build:
+      context: ./mcp-tools
+      dockerfile: Dockerfile
+    container_name: mcp-tools
+    restart: unless-stopped
+    ports:
+      - "5020:5020"
+    networks:
+      - ai-services
+
+networks:
+  ai-services:
+    name: ai-services
+    driver: bridge
+
+volumes:
+  comfyui:
+    name: comfyui
+  piper-voices:
+    name: piper-voices
+  piper-config:
+    name: piper-config
+  ollama-models:
+    name: ollama
