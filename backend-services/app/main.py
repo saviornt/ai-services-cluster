@@ -1,168 +1,153 @@
-import requests
-import json
-import uuid
-import os
-from datetime import datetime
-from fastapi import FastAPI, HTTPException
-from fastapi.middleware.cors import CORSMiddleware
 from contextlib import asynccontextmanager
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import JSONResponse
+from datetime import datetime, timezone
 
-from app.models import ChatRequest, ChatResponse, HealthResponse
 from app.settings import settings
-from app.database import init_database, close_database, get_redis, get_db
-from app.logging import log_error, logger
-from app.gpu import acquire_gpu_with_queue, release_gpu, get_gpu_status
+from app.ollama_client import ollama_client
+from app.models import ChatRequest, ChatResponse, HealthResponse, ModelCreateRequest
+from app.logging import logger, log_error
+from app.gpu import gpu_manager  # new singleton (no legacy wrappers)
 
-TESTING = os.getenv("TESTING") == "true"
+# Import database components
+from app.database import log_conversation, redis_client
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Startup
-    logger.info("Starting Backend Services...")
-    await init_database()
-    yield
+    """Lifespan manager for async resources."""
+    logger.info("backend_startup - initializing services")
+    try:
+        # Inject Redis client into GPU manager
+        gpu_manager.set_redis_client(redis_client)
 
-    # Shutdown
-    logger.info("Shutting down Backend Services...")
-    await close_database()
+        # Test Ollama connection
+        await ollama_client.list_models()
+        logger.info("ollama_connection_success")
+    except Exception as e:
+        await log_error("startup_failed", exc=e)
+    yield
+    await ollama_client.close()
+    logger.info("backend_shutdown - resources cleaned up")
 
 
 app = FastAPI(
-    title="AI Orchestration Cluster - Backend Services",
-    version="0.2.0",
+    title="AI Services Backend",
+    description="Production-ready agentic backend with dynamic system prompts and Ollama integration",
+    version="1.0.0",
     lifespan=lifespan,
 )
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+
+@app.get("/health")
+async def health() -> HealthResponse:
+    """Health check with proper separate Redis check (not via GPU)."""
+    try:
+        mongo_ok = True  # TODO: add real Mongo ping later if needed
+        # Direct Redis health check
+        redis_ok = redis_client.ping() if redis_client else False
+        gpu_status = await gpu_manager.get_gpu_status()
+
+        return HealthResponse(
+            status="healthy" if redis_ok else "degraded",
+            mongo_logging=mongo_ok,
+            redis_connected=redis_ok,
+        )
+    except Exception as e:
+        await log_error("health_check_failed", exc=e)
+        return HealthResponse(
+            status="degraded", mongo_logging=False, redis_connected=False
+        )
 
 
-# === Endpoints ===
-@app.get("/")
-async def root():
-    return {"status": "Backend Services running", "version": "0.2.0"}
+@app.get("/models")
+async def list_models():
+    """List all Ollama models."""
+    try:
+        return await ollama_client.list_models()
+    except Exception as e:
+        await log_error("list_models_failed", exc=e)
+        raise HTTPException(status_code=500, detail="Failed to list models")
 
 
-@app.get("/health", response_model=HealthResponse)
-async def health():
-    redis = get_redis()
-    db = get_db()
-    return HealthResponse(
-        status="ok", mongo_logging=db is not None, redis_connected=redis is not None
-    )
-
-
-@app.get("/gpu/status")
-async def gpu_status():
-    redis = get_redis()
-    status = await get_gpu_status(redis)
-    return status
+@app.post("/models/create")
+async def create_model(request: ModelCreateRequest):
+    """Create a persistent custom model (Modelfile-style)."""
+    try:
+        result = await ollama_client.create_model(request.name, request.modelfile)
+        logger.info(f"model_created - name={request.name}")
+        return result
+    except Exception as e:
+        await log_error(
+            "model_creation_failed", exc=e, context={"model_name": request.name}
+        )
+        raise HTTPException(status_code=500, detail=str(e))
 
 
 @app.post("/chat", response_model=ChatResponse)
 async def chat(request: ChatRequest):
+    """Main chat endpoint with dynamic system prompt + options + conversation logging."""
     session_id = (
-        request.session_id or f"session_{datetime.now().strftime('%Y%m%d%H%M%S')}"
+        request.session_id
+        or f"session_{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}"
     )
-    redis = get_redis()
-    db = get_db()
-    request_id = str(uuid.uuid4())
+
+    # GPU scheduler check using the new manager
+    if not await gpu_manager.acquire_gpu_with_queue():
+        logger.warning("gpu_busy - request rejected")
+        return ChatResponse(
+            response="GPU is currently busy. Please try again later.",
+            session_id=session_id,
+            timestamp=datetime.now(timezone.utc),
+        )
 
     try:
-        # GPU Access (gracefully handle no Redis)
-        try:
-            gpu_granted = await acquire_gpu_with_queue(redis, request_id=request_id)
-
-            if not gpu_granted:
-                return ChatResponse(
-                    response="GPU is currently busy. Please try again later.",
-                    tools_used=[],
-                    session_id=session_id,
-                )
-        except Exception as e:
-            logger.error(f"GPU queue error: {e}")
-            gpu_granted = True  # Allow access if Redis fails
-
-        # Load history (safe even without Redis)
-        history = []
-        if redis:
-            try:
-                hist = await redis.get(f"history:{session_id}")
-                if hist:
-                    history = json.loads(hist)
-            except Exception:
-                pass  # Ignore Redis errors in chat
-
-        # Build prompt
-        prompt = ""
-        for msg in history[-6:]:
-            prompt += f"{msg['role']}: {msg['content']}\n"
-        prompt += f"User: {request.message}\nAssistant: "
-
-        # Call Ollama
-        ollama_resp = requests.post(
-            f"{settings.ollama_host}/api/generate",
-            json={
-                "model": request.model,
-                "prompt": prompt,
-                "stream": False,
-                "options": {"temperature": 0.7},
-            },
-            timeout=120,
+        logger.info(
+            f"chat_request_start - model={request.model or settings.ollama_default_model}, has_system={bool(request.system)}"
         )
-        ollama_resp.raise_for_status()
-        assistant_response = ollama_resp.json().get("response", "No response.")
 
-        # Save history (safe)
-        history.append({"role": "user", "content": request.message})
-        history.append({"role": "assistant", "content": assistant_response})
-        if redis:
-            try:
-                await redis.set(
-                    f"history:{session_id}", json.dumps(history[-12:]), ex=7200
-                )
-            except Exception:
-                pass
+        response_data = await ollama_client.generate(
+            model=request.model or settings.ollama_default_model,
+            prompt=request.message,
+            system=request.system,
+            options=request.options,
+        )
 
-        # Save to MongoDB (safe)
-        if db is not None:
-            try:
-                await db["conversations"].insert_one(
-                    {
-                        "session_id": session_id,
-                        "user_message": request.message,
-                        "assistant_response": assistant_response,
-                        "model": request.model,
-                        "timestamp": datetime.utcnow(),
-                    }
-                )
-            except Exception:
-                pass
+        final_response = response_data.get("response", "")
 
+        # ✅ Actually log the conversation to MongoDB
+        await log_conversation(
+            session_id=session_id,
+            user_message=request.message,
+            assistant_response=final_response,
+            model=request.model or settings.ollama_default_model,
+        )
+
+        logger.info(f"chat_request_success - response_length={len(final_response)}")
         return ChatResponse(
-            response=assistant_response, tools_used=[], session_id=session_id
+            response=final_response,
+            session_id=session_id,
+            timestamp=datetime.now(timezone.utc),
         )
 
     except Exception as e:
-        await log_error("Error in /chat endpoint", e, {"session_id": session_id})
-        raise HTTPException(status_code=500, detail=str(e))
-
+        await log_error(
+            "chat_request_failed", exc=e, context={"session_id": session_id}
+        )
+        raise HTTPException(status_code=500, detail="Internal server error")
     finally:
-        # Always try to release GPU
-        if redis:
-            try:
-                await release_gpu(redis, request_id=request_id)
-            except Exception:
-                pass
+        await gpu_manager.release_gpu()
+
+
+@app.post("/v1/chat/completions")
+async def openai_compatible():
+    return JSONResponse(
+        status_code=501,
+        content={"error": "OpenAI-compatible endpoint coming in Phase 4"},
+    )
 
 
 if __name__ == "__main__":
     import uvicorn
 
-    uvicorn.run(app, host="0.0.0.0", port=5010)
+    uvicorn.run(app, host=settings.app_host, port=settings.app_port)

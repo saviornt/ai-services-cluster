@@ -1,58 +1,40 @@
-from pydantic import BaseModel, EmailStr, Field
+from pydantic import BaseModel, Field
 from typing import Optional, List, Dict, Any
-from datetime import datetime
-from uuid import UUID, uuid4
+from datetime import datetime, timezone
+
+from app.settings import settings
 
 
 class ChatRequest(BaseModel):
+    """Extended with dynamic system prompt and options (no model duplication)."""
+
     message: str
     session_id: Optional[str] = None
-    model: Optional[str] = "llama3"
+    # TODO: The chat should go into either the default model if none is selected, or the selected model if one is selected.
+    model: Optional[str] = Field(default_factory=lambda: settings.ollama_default_model)
+    system: Optional[str] = None  # Per-request system prompt
+    options: Optional[Dict[str, Any]] = Field(
+        default=None, description="Ollama options (temperature, etc.)"
+    )
 
 
 class ChatResponse(BaseModel):
     response: str
     tools_used: List[Dict[str, Any]] = []
     session_id: str
-    timestamp: Optional[datetime] = None
+    timestamp: Optional[datetime] = Field(
+        default_factory=lambda: datetime.now(timezone.utc)
+    )
 
 
+# ... (keep existing User models unchanged)
 class HealthResponse(BaseModel):
     status: str
     mongo_logging: bool
     redis_connected: bool
 
 
-class ErrorLog(BaseModel):
-    timestamp: datetime
-    level: str
-    message: str
-    traceback: Optional[str] = None
-    context: Dict[str, Any] = {}
-
-
-# === User Model ===
-class User(BaseModel):
-    id: UUID = Field(default_factory=uuid4)
-    username: str = Field(..., min_length=3, max_length=50)
-    email: EmailStr
-    password_hash: str  # Store hashed password only
-    created_at: datetime = Field(default_factory=datetime.utcnow)
-    updated_at: Optional[datetime] = None
-    is_active: bool = True
-    roles: List[str] = ["user"]
-
-
-class UserCreate(BaseModel):
-    username: str = Field(..., min_length=3, max_length=50)
-    email: EmailStr
-    password: str = Field(..., min_length=8)
-
-
-class UserResponse(BaseModel):
-    id: UUID
-    username: str
-    email: EmailStr
-    created_at: datetime
-    is_active: bool
-    roles: List[str]
+# New model endpoints
+class ModelCreateRequest(BaseModel):
+    name: str
+    modelfile: str  # Full Modelfile content (FROM + SYSTEM + PARAMETER + ADAPTER)

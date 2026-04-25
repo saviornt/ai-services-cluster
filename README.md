@@ -391,9 +391,7 @@ This is critical for debugging agent behavior.
 
 * Multi-agent collaboration
 * Distributed workloads
-* GPU scheduling
 * Voice interaction loop (TTS + STT)
-* Unreal Engine integration (for your game workflows)
 * Plugin/tool marketplace
 
 ---
